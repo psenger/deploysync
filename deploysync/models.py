@@ -1,84 +1,73 @@
-"""Core data models for deploysync."""
+"""Data models for DeploySync."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, List, Optional, Any
 from enum import Enum
 
 
-class EnvironmentType(Enum):
-    """Environment type enumeration."""
-    DEVELOPMENT = "development"
-    STAGING = "staging"
-    PRODUCTION = "production"
-    TEST = "test"
+class EnvironmentStatus(Enum):
+    """Environment status enumeration."""
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+    MAINTENANCE = "maintenance"
 
 
-class ConfigurationStatus(Enum):
-    """Configuration status enumeration."""
-    IN_SYNC = "in_sync"
-    DRIFTED = "drifted"
-    UNKNOWN = "unknown"
-    ERROR = "error"
-
-
-@dataclass
-class ConfigurationItem:
-    """Represents a single configuration item."""
-    key: str
-    value: Any
-    source: str
-    last_modified: datetime
-    checksum: str
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-    def __hash__(self) -> int:
-        return hash((self.key, str(self.value), self.source))
+class SyncStrategy(Enum):
+    """Synchronization strategy enumeration."""
+    MANUAL = "manual"
+    AUTOMATIC = "automatic"
+    APPROVAL_REQUIRED = "approval_required"
 
 
 @dataclass
 class Environment:
     """Represents a deployment environment."""
+    id: str
     name: str
-    environment_type: EnvironmentType
+    description: str
+    status: EnvironmentStatus
+    sync_strategy: SyncStrategy
     endpoint: str
-    configurations: Dict[str, ConfigurationItem] = field(default_factory=dict)
-    last_sync: Optional[datetime] = None
-    status: ConfigurationStatus = ConfigurationStatus.UNKNOWN
-    
-    def add_configuration(self, config: ConfigurationItem) -> None:
-        """Add a configuration item to the environment."""
-        self.configurations[config.key] = config
-    
-    def get_configuration(self, key: str) -> Optional[ConfigurationItem]:
-        """Get a configuration item by key."""
-        return self.configurations.get(key)
-    
-    def remove_configuration(self, key: str) -> bool:
-        """Remove a configuration item by key."""
-        if key in self.configurations:
-            del self.configurations[key]
-            return True
-        return False
+    credentials: Optional[Dict[str, str]] = None
+    tags: Optional[Dict[str, str]] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
 
 
 @dataclass
-class DriftDetection:
-    """Represents a configuration drift detection result."""
+class ConfigurationSnapshot:
+    """Represents a configuration snapshot at a point in time."""
+    id: str
+    environment_id: str
+    timestamp: datetime
+    config_hash: str
+    config_data: Dict[str, Any]
+    metadata: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class DriftResult:
+    """Represents the result of a drift detection operation."""
     source_environment: str
     target_environment: str
-    detected_at: datetime
-    drifted_keys: List[str]
-    missing_keys: List[str]
-    extra_keys: List[str]
-    severity: str = "medium"
-    
-    @property
-    def has_drift(self) -> bool:
-        """Check if any drift was detected."""
-        return bool(self.drifted_keys or self.missing_keys or self.extra_keys)
-    
-    @property
-    def drift_count(self) -> int:
-        """Get total number of drifted items."""
-        return len(self.drifted_keys) + len(self.missing_keys) + len(self.extra_keys)
+    has_drift: bool
+    drift_score: float
+    differences: List[Dict[str, Any]]
+    timestamp: datetime
+    metadata: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class SyncOperation:
+    """Represents a synchronization operation."""
+    id: str
+    source_environment: str
+    target_environment: str
+    operation_type: str  # 'sync', 'rollback'
+    status: str  # 'pending', 'in_progress', 'completed', 'failed'
+    started_at: datetime
+    completed_at: Optional[datetime] = None
+    changes_applied: Optional[List[Dict[str, Any]]] = None
+    error_message: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
