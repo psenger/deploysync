@@ -1,171 +1,246 @@
-"""Configuration drift detection engine."""
-
+import asyncio
 import logging
-from typing import Dict, List, Optional, Any, Tuple
-from datetime import datetime
-import hashlib
-import json
+from typing import Dict, List, Optional, Set, Any
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
-from .models import Environment, ConfigurationSnapshot, DriftResult
-from .config import DeploySyncConfig
+from .models import Environment, ConfigurationDrift
+from .config import DetectorConfig
 
 
 logger = logging.getLogger(__name__)
 
 
-class DriftDetector:
+@dataclass
+class DriftResult:
+    """Result of a drift detection operation."""
+    environment_id: str
+    drift_count: int
+    drifts: List[ConfigurationDrift]
+    timestamp: datetime
+    success: bool
+    error_message: Optional[str] = None
+
+
+class DetectorError(Exception):
+    """Custom exception for detector operations."""
+    pass
+
+
+class ConfigurationDetector:
     """Detects configuration drift between environments."""
     
-    def __init__(self, config: DeploySyncConfig):
+    def __init__(self, config: DetectorConfig):
         self.config = config
-        self._snapshots: Dict[str, ConfigurationSnapshot] = {}
+        self._environments: Dict[str, Environment] = {}
+        self._last_check: Dict[str, datetime] = {}
+        self._running = False
         
-    def add_snapshot(self, environment: Environment, config_data: Dict[str, Any]) -> str:
-        """Add a configuration snapshot for an environment.
-        
-        Args:
-            environment: The environment this snapshot belongs to
-            config_data: Dictionary containing configuration data
-            
-        Returns:
-            Snapshot ID for the created snapshot
-        """
-        snapshot_id = self._generate_snapshot_id(environment.name, config_data)
-        
-        snapshot = ConfigurationSnapshot(
-            id=snapshot_id,
-            environment_id=environment.id,
-            timestamp=datetime.utcnow(),
-            config_hash=self._calculate_hash(config_data),
-            config_data=config_data
-        )
-        
-        self._snapshots[snapshot_id] = snapshot
-        logger.info(f"Added snapshot {snapshot_id} for environment {environment.name}")
-        return snapshot_id
+    def register_environment(self, environment: Environment) -> None:
+        """Register an environment for monitoring."""
+        try:
+            self._environments[environment.id] = environment
+            self._last_check[environment.id] = datetime.now()
+            logger.info(f"Registered environment: {environment.name} ({environment.id})")
+        except Exception as e:
+            logger.error(f"Failed to register environment {environment.id}: {e}")
+            raise DetectorError(f"Environment registration failed: {e}")
     
-    def detect_drift(self, source_env: Environment, target_env: Environment) -> DriftResult:
-        """Detect configuration drift between two environments.
-        
-        Args:
-            source_env: Source environment to compare from
-            target_env: Target environment to compare to
+    def unregister_environment(self, environment_id: str) -> None:
+        """Unregister an environment from monitoring."""
+        if environment_id in self._environments:
+            del self._environments[environment_id]
+            del self._last_check[environment_id]
+            logger.info(f"Unregistered environment: {environment_id}")
+    
+    async def detect_drift(self, source_env_id: str, target_env_id: str) -> DriftResult:
+        """Detect configuration drift between two environments."""
+        try:
+            if source_env_id not in self._environments:
+                raise DetectorError(f"Source environment {source_env_id} not registered")
+            if target_env_id not in self._environments:
+                raise DetectorError(f"Target environment {target_env_id} not registered")
             
-        Returns:
-            DriftResult containing detected differences
-        """
-        source_snapshot = self._get_latest_snapshot(source_env.id)
-        target_snapshot = self._get_latest_snapshot(target_env.id)
-        
-        if not source_snapshot:
-            raise ValueError(f"No snapshot found for source environment {source_env.name}")
-        if not target_snapshot:
-            raise ValueError(f"No snapshot found for target environment {target_env.name}")
-        
-        # Quick hash comparison
-        if source_snapshot.config_hash == target_snapshot.config_hash:
-            return DriftResult(
-                source_environment=source_env.name,
-                target_environment=target_env.name,
-                has_drift=False,
-                drift_score=0.0,
-                differences=[],
-                timestamp=datetime.utcnow()
+            source_env = self._environments[source_env_id]
+            target_env = self._environments[target_env_id]
+            
+            logger.info(f"Detecting drift: {source_env.name} -> {target_env.name}")
+            
+            # Simulate async configuration fetching
+            source_config = await self._fetch_configuration(source_env)
+            target_config = await self._fetch_configuration(target_env)
+            
+            drifts = self._compare_configurations(source_config, target_config, 
+                                                source_env_id, target_env_id)
+            
+            self._last_check[source_env_id] = datetime.now()
+            self._last_check[target_env_id] = datetime.now()
+            
+            result = DriftResult(
+                environment_id=target_env_id,
+                drift_count=len(drifts),
+                drifts=drifts,
+                timestamp=datetime.now(),
+                success=True
             )
-        
-        # Detailed comparison
-        differences = self._compare_configurations(
-            source_snapshot.config_data,
-            target_snapshot.config_data
-        )
-        
-        drift_score = self._calculate_drift_score(differences)
-        
-        result = DriftResult(
-            source_environment=source_env.name,
-            target_environment=target_env.name,
-            has_drift=len(differences) > 0,
-            drift_score=drift_score,
-            differences=differences,
-            timestamp=datetime.utcnow()
-        )
-        
-        logger.info(f"Drift detection complete: {source_env.name} -> {target_env.name}, "
-                   f"drift_score={drift_score:.2f}, differences={len(differences)}")
-        
-        return result
+            
+            if drifts:
+                logger.warning(f"Found {len(drifts)} configuration drifts")
+            else:
+                logger.info("No configuration drift detected")
+                
+            return result
+            
+        except DetectorError:
+            raise
+        except Exception as e:
+            logger.error(f"Drift detection failed: {e}")
+            return DriftResult(
+                environment_id=target_env_id,
+                drift_count=0,
+                drifts=[],
+                timestamp=datetime.now(),
+                success=False,
+                error_message=str(e)
+            )
     
-    def _get_latest_snapshot(self, environment_id: str) -> Optional[ConfigurationSnapshot]:
-        """Get the latest snapshot for an environment."""
-        env_snapshots = [
-            snapshot for snapshot in self._snapshots.values()
-            if snapshot.environment_id == environment_id
-        ]
+    async def detect_all_drifts(self) -> List[DriftResult]:
+        """Detect drift for all registered environment pairs."""
+        results = []
+        env_ids = list(self._environments.keys())
         
-        if not env_snapshots:
-            return None
+        tasks = []
+        for i, source_id in enumerate(env_ids):
+            for target_id in env_ids[i+1:]:
+                task = self.detect_drift(source_id, target_id)
+                tasks.append(task)
         
-        return max(env_snapshots, key=lambda s: s.timestamp)
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            # Filter out exceptions and convert to DriftResult objects
+            valid_results = []
+            for result in results:
+                if isinstance(result, Exception):
+                    logger.error(f"Drift detection task failed: {result}")
+                else:
+                    valid_results.append(result)
+            results = valid_results
+        
+        return results
     
-    def _compare_configurations(self, source: Dict[str, Any], target: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Compare two configuration dictionaries and return differences."""
-        differences = []
+    async def _fetch_configuration(self, environment: Environment) -> Dict[str, Any]:
+        """Fetch configuration from an environment."""
+        # Simulate async network call with delay
+        await asyncio.sleep(0.1)
         
-        # Find missing keys in target
-        for key in source:
-            if key not in target:
-                differences.append({
-                    'type': 'missing_key',
-                    'key': key,
-                    'source_value': source[key],
-                    'target_value': None
-                })
-            elif source[key] != target[key]:
-                differences.append({
-                    'type': 'value_mismatch',
-                    'key': key,
-                    'source_value': source[key],
-                    'target_value': target[key]
-                })
-        
-        # Find extra keys in target
-        for key in target:
-            if key not in source:
-                differences.append({
-                    'type': 'extra_key',
-                    'key': key,
-                    'source_value': None,
-                    'target_value': target[key]
-                })
-        
-        return differences
-    
-    def _calculate_drift_score(self, differences: List[Dict[str, Any]]) -> float:
-        """Calculate a drift score based on the number and type of differences."""
-        if not differences:
-            return 0.0
-        
-        score = 0.0
-        weights = {
-            'missing_key': 1.0,
-            'extra_key': 0.8,
-            'value_mismatch': 1.2
+        # For now, return mock configuration based on environment
+        return {
+            "database_url": f"postgresql://db-{environment.name}.example.com:5432/app",
+            "redis_url": f"redis://redis-{environment.name}.example.com:6379",
+            "api_version": "v1.0.0" if environment.name == "production" else "v1.1.0",
+            "debug_mode": environment.name != "production",
+            "max_connections": 100 if environment.name == "production" else 50,
+            "feature_flags": {
+                "new_feature": environment.name in ["staging", "development"],
+                "legacy_support": True
+            }
         }
-        
-        for diff in differences:
-            score += weights.get(diff['type'], 1.0)
-        
-        # Normalize score (0-1 scale)
-        max_possible_score = len(differences) * max(weights.values())
-        return min(score / max_possible_score, 1.0) if max_possible_score > 0 else 0.0
     
-    def _calculate_hash(self, data: Dict[str, Any]) -> str:
-        """Calculate SHA-256 hash of configuration data."""
-        serialized = json.dumps(data, sort_keys=True, default=str)
-        return hashlib.sha256(serialized.encode()).hexdigest()
+    def _compare_configurations(self, source_config: Dict[str, Any], 
+                              target_config: Dict[str, Any],
+                              source_env_id: str, target_env_id: str) -> List[ConfigurationDrift]:
+        """Compare two configuration dictionaries and return drifts."""
+        drifts = []
+        all_keys = set(source_config.keys()) | set(target_config.keys())
+        
+        for key in all_keys:
+            if key not in source_config:
+                drift = ConfigurationDrift(
+                    key=key,
+                    source_value=None,
+                    target_value=target_config[key],
+                    source_environment=source_env_id,
+                    target_environment=target_env_id,
+                    drift_type="missing_in_source",
+                    detected_at=datetime.now()
+                )
+                drifts.append(drift)
+            elif key not in target_config:
+                drift = ConfigurationDrift(
+                    key=key,
+                    source_value=source_config[key],
+                    target_value=None,
+                    source_environment=source_env_id,
+                    target_environment=target_env_id,
+                    drift_type="missing_in_target",
+                    detected_at=datetime.now()
+                )
+                drifts.append(drift)
+            elif source_config[key] != target_config[key]:
+                drift = ConfigurationDrift(
+                    key=key,
+                    source_value=source_config[key],
+                    target_value=target_config[key],
+                    source_environment=source_env_id,
+                    target_environment=target_env_id,
+                    drift_type="value_mismatch",
+                    detected_at=datetime.now()
+                )
+                drifts.append(drift)
+        
+        return drifts
     
-    def _generate_snapshot_id(self, env_name: str, config_data: Dict[str, Any]) -> str:
-        """Generate a unique snapshot ID."""
-        timestamp = datetime.utcnow().isoformat()
-        content = f"{env_name}:{timestamp}:{self._calculate_hash(config_data)}"
-        return hashlib.md5(content.encode()).hexdigest()[:12]
+    def get_environment_status(self) -> Dict[str, Dict[str, Any]]:
+        """Get status information for all registered environments."""
+        status = {}
+        for env_id, env in self._environments.items():
+            last_check = self._last_check.get(env_id)
+            status[env_id] = {
+                "name": env.name,
+                "type": env.environment_type,
+                "last_check": last_check.isoformat() if last_check else None,
+                "is_stale": (
+                    last_check and 
+                    datetime.now() - last_check > timedelta(minutes=self.config.stale_threshold_minutes)
+                ) if last_check else True
+            }
+        return status
+    
+    async def start_monitoring(self) -> None:
+        """Start continuous drift monitoring."""
+        if self._running:
+            logger.warning("Monitoring is already running")
+            return
+        
+        self._running = True
+        logger.info("Started configuration drift monitoring")
+        
+        try:
+            while self._running:
+                await self._monitoring_cycle()
+                await asyncio.sleep(self.config.check_interval_seconds)
+        except asyncio.CancelledError:
+            logger.info("Monitoring cancelled")
+        except Exception as e:
+            logger.error(f"Monitoring error: {e}")
+        finally:
+            self._running = False
+    
+    def stop_monitoring(self) -> None:
+        """Stop continuous drift monitoring."""
+        self._running = False
+        logger.info("Stopped configuration drift monitoring")
+    
+    async def _monitoring_cycle(self) -> None:
+        """Execute one monitoring cycle."""
+        try:
+            results = await self.detect_all_drifts()
+            drift_count = sum(result.drift_count for result in results if result.success)
+            
+            if drift_count > 0:
+                logger.warning(f"Monitoring cycle detected {drift_count} total drifts")
+            else:
+                logger.debug("Monitoring cycle completed - no drifts detected")
+                
+        except Exception as e:
+            logger.error(f"Monitoring cycle failed: {e}")
