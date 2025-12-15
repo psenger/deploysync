@@ -1,246 +1,164 @@
-import asyncio
 import logging
-from typing import Dict, List, Optional, Set, Any
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-
-from .models import Environment, ConfigurationDrift
-from .config import DetectorConfig
-
+from typing import Dict, List, Optional, Any
+from datetime import datetime
+import json
+from .models import Environment, ConfigDrift, ComparisonResult
+from .config import Config
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass
-class DriftResult:
-    """Result of a drift detection operation."""
-    environment_id: str
-    drift_count: int
-    drifts: List[ConfigurationDrift]
-    timestamp: datetime
-    success: bool
-    error_message: Optional[str] = None
-
-
-class DetectorError(Exception):
-    """Custom exception for detector operations."""
-    pass
-
-
-class ConfigurationDetector:
+class DriftDetector:
     """Detects configuration drift between environments."""
     
-    def __init__(self, config: DetectorConfig):
+    def __init__(self, config: Config):
         self.config = config
-        self._environments: Dict[str, Environment] = {}
-        self._last_check: Dict[str, datetime] = {}
-        self._running = False
+        self.threshold = config.drift_threshold
+        self.ignored_keys = set(config.ignored_keys or [])
         
-    def register_environment(self, environment: Environment) -> None:
-        """Register an environment for monitoring."""
+    def detect_drift(self, source_env: Environment, target_env: Environment) -> ConfigDrift:
+        """Detect drift between two environments."""
         try:
-            self._environments[environment.id] = environment
-            self._last_check[environment.id] = datetime.now()
-            logger.info(f"Registered environment: {environment.name} ({environment.id})")
-        except Exception as e:
-            logger.error(f"Failed to register environment {environment.id}: {e}")
-            raise DetectorError(f"Environment registration failed: {e}")
-    
-    def unregister_environment(self, environment_id: str) -> None:
-        """Unregister an environment from monitoring."""
-        if environment_id in self._environments:
-            del self._environments[environment_id]
-            del self._last_check[environment_id]
-            logger.info(f"Unregistered environment: {environment_id}")
-    
-    async def detect_drift(self, source_env_id: str, target_env_id: str) -> DriftResult:
-        """Detect configuration drift between two environments."""
-        try:
-            if source_env_id not in self._environments:
-                raise DetectorError(f"Source environment {source_env_id} not registered")
-            if target_env_id not in self._environments:
-                raise DetectorError(f"Target environment {target_env_id} not registered")
+            logger.info(f"Detecting drift between {source_env.name} and {target_env.name}")
             
-            source_env = self._environments[source_env_id]
-            target_env = self._environments[target_env_id]
+            # Handle None or empty configurations
+            source_config = source_env.configuration or {}
+            target_config = target_env.configuration or {}
             
-            logger.info(f"Detecting drift: {source_env.name} -> {target_env.name}")
+            if not source_config and not target_config:
+                logger.warning("Both configurations are empty")
+                return ConfigDrift(
+                    source_env=source_env.name,
+                    target_env=target_env.name,
+                    drift_percentage=0.0,
+                    differences=[],
+                    detected_at=datetime.now()
+                )
             
-            # Simulate async configuration fetching
-            source_config = await self._fetch_configuration(source_env)
-            target_config = await self._fetch_configuration(target_env)
+            differences = self._compare_configs(source_config, target_config)
+            drift_percentage = self._calculate_drift_percentage(source_config, target_config, differences)
             
-            drifts = self._compare_configurations(source_config, target_config, 
-                                                source_env_id, target_env_id)
-            
-            self._last_check[source_env_id] = datetime.now()
-            self._last_check[target_env_id] = datetime.now()
-            
-            result = DriftResult(
-                environment_id=target_env_id,
-                drift_count=len(drifts),
-                drifts=drifts,
-                timestamp=datetime.now(),
-                success=True
+            return ConfigDrift(
+                source_env=source_env.name,
+                target_env=target_env.name,
+                drift_percentage=drift_percentage,
+                differences=differences,
+                detected_at=datetime.now()
             )
             
-            if drifts:
-                logger.warning(f"Found {len(drifts)} configuration drifts")
-            else:
-                logger.info("No configuration drift detected")
-                
-            return result
-            
-        except DetectorError:
-            raise
         except Exception as e:
-            logger.error(f"Drift detection failed: {e}")
-            return DriftResult(
-                environment_id=target_env_id,
-                drift_count=0,
-                drifts=[],
-                timestamp=datetime.now(),
-                success=False,
-                error_message=str(e)
+            logger.error(f"Error detecting drift: {str(e)}")
+            # Return empty drift result on error
+            return ConfigDrift(
+                source_env=source_env.name,
+                target_env=target_env.name,
+                drift_percentage=0.0,
+                differences=[],
+                detected_at=datetime.now(),
+                error=str(e)
             )
     
-    async def detect_all_drifts(self) -> List[DriftResult]:
-        """Detect drift for all registered environment pairs."""
-        results = []
-        env_ids = list(self._environments.keys())
+    def _compare_configs(self, source: Dict[str, Any], target: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Compare two configuration dictionaries."""
+        differences = []
         
-        tasks = []
-        for i, source_id in enumerate(env_ids):
-            for target_id in env_ids[i+1:]:
-                task = self.detect_drift(source_id, target_id)
-                tasks.append(task)
-        
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            # Filter out exceptions and convert to DriftResult objects
-            valid_results = []
-            for result in results:
-                if isinstance(result, Exception):
-                    logger.error(f"Drift detection task failed: {result}")
-                else:
-                    valid_results.append(result)
-            results = valid_results
-        
-        return results
-    
-    async def _fetch_configuration(self, environment: Environment) -> Dict[str, Any]:
-        """Fetch configuration from an environment."""
-        # Simulate async network call with delay
-        await asyncio.sleep(0.1)
-        
-        # For now, return mock configuration based on environment
-        return {
-            "database_url": f"postgresql://db-{environment.name}.example.com:5432/app",
-            "redis_url": f"redis://redis-{environment.name}.example.com:6379",
-            "api_version": "v1.0.0" if environment.name == "production" else "v1.1.0",
-            "debug_mode": environment.name != "production",
-            "max_connections": 100 if environment.name == "production" else 50,
-            "feature_flags": {
-                "new_feature": environment.name in ["staging", "development"],
-                "legacy_support": True
-            }
-        }
-    
-    def _compare_configurations(self, source_config: Dict[str, Any], 
-                              target_config: Dict[str, Any],
-                              source_env_id: str, target_env_id: str) -> List[ConfigurationDrift]:
-        """Compare two configuration dictionaries and return drifts."""
-        drifts = []
-        all_keys = set(source_config.keys()) | set(target_config.keys())
+        # Get all unique keys from both configs
+        all_keys = set(source.keys()) | set(target.keys())
         
         for key in all_keys:
-            if key not in source_config:
-                drift = ConfigurationDrift(
-                    key=key,
-                    source_value=None,
-                    target_value=target_config[key],
-                    source_environment=source_env_id,
-                    target_environment=target_env_id,
-                    drift_type="missing_in_source",
-                    detected_at=datetime.now()
-                )
-                drifts.append(drift)
-            elif key not in target_config:
-                drift = ConfigurationDrift(
-                    key=key,
-                    source_value=source_config[key],
-                    target_value=None,
-                    source_environment=source_env_id,
-                    target_environment=target_env_id,
-                    drift_type="missing_in_target",
-                    detected_at=datetime.now()
-                )
-                drifts.append(drift)
-            elif source_config[key] != target_config[key]:
-                drift = ConfigurationDrift(
-                    key=key,
-                    source_value=source_config[key],
-                    target_value=target_config[key],
-                    source_environment=source_env_id,
-                    target_environment=target_env_id,
-                    drift_type="value_mismatch",
-                    detected_at=datetime.now()
-                )
-                drifts.append(drift)
-        
-        return drifts
-    
-    def get_environment_status(self) -> Dict[str, Dict[str, Any]]:
-        """Get status information for all registered environments."""
-        status = {}
-        for env_id, env in self._environments.items():
-            last_check = self._last_check.get(env_id)
-            status[env_id] = {
-                "name": env.name,
-                "type": env.environment_type,
-                "last_check": last_check.isoformat() if last_check else None,
-                "is_stale": (
-                    last_check and 
-                    datetime.now() - last_check > timedelta(minutes=self.config.stale_threshold_minutes)
-                ) if last_check else True
-            }
-        return status
-    
-    async def start_monitoring(self) -> None:
-        """Start continuous drift monitoring."""
-        if self._running:
-            logger.warning("Monitoring is already running")
-            return
-        
-        self._running = True
-        logger.info("Started configuration drift monitoring")
-        
-        try:
-            while self._running:
-                await self._monitoring_cycle()
-                await asyncio.sleep(self.config.check_interval_seconds)
-        except asyncio.CancelledError:
-            logger.info("Monitoring cancelled")
-        except Exception as e:
-            logger.error(f"Monitoring error: {e}")
-        finally:
-            self._running = False
-    
-    def stop_monitoring(self) -> None:
-        """Stop continuous drift monitoring."""
-        self._running = False
-        logger.info("Stopped configuration drift monitoring")
-    
-    async def _monitoring_cycle(self) -> None:
-        """Execute one monitoring cycle."""
-        try:
-            results = await self.detect_all_drifts()
-            drift_count = sum(result.drift_count for result in results if result.success)
-            
-            if drift_count > 0:
-                logger.warning(f"Monitoring cycle detected {drift_count} total drifts")
-            else:
-                logger.debug("Monitoring cycle completed - no drifts detected")
+            if key in self.ignored_keys:
+                continue
                 
-        except Exception as e:
-            logger.error(f"Monitoring cycle failed: {e}")
+            try:
+                source_val = source.get(key)
+                target_val = target.get(key)
+                
+                if source_val != target_val:
+                    # Handle nested dictionaries
+                    if isinstance(source_val, dict) and isinstance(target_val, dict):
+                        nested_diffs = self._compare_configs(source_val, target_val)
+                        if nested_diffs:
+                            differences.extend([
+                                {**diff, 'key': f"{key}.{diff['key']}"} 
+                                for diff in nested_diffs
+                            ])
+                    else:
+                        differences.append({
+                            'key': key,
+                            'source_value': source_val,
+                            'target_value': target_val,
+                            'type': self._get_diff_type(source_val, target_val)
+                        })
+                        
+            except (TypeError, AttributeError) as e:
+                logger.warning(f"Error comparing key '{key}': {str(e)}")
+                differences.append({
+                    'key': key,
+                    'source_value': str(source_val) if source_val is not None else None,
+                    'target_value': str(target_val) if target_val is not None else None,
+                    'type': 'comparison_error',
+                    'error': str(e)
+                })
+        
+        return differences
+    
+    def _get_diff_type(self, source_val: Any, target_val: Any) -> str:
+        """Determine the type of difference between values."""
+        if source_val is None:
+            return 'added'
+        elif target_val is None:
+            return 'removed'
+        elif type(source_val) != type(target_val):
+            return 'type_changed'
+        else:
+            return 'modified'
+    
+    def _calculate_drift_percentage(self, source: Dict[str, Any], target: Dict[str, Any], 
+                                  differences: List[Dict[str, Any]]) -> float:
+        """Calculate drift percentage based on differences."""
+        try:
+            # Get total number of configuration keys (excluding ignored)
+            all_keys = set(source.keys()) | set(target.keys())
+            filtered_keys = all_keys - self.ignored_keys
+            
+            if not filtered_keys:
+                return 0.0
+            
+            # Count unique keys that have differences
+            diff_keys = set(diff['key'].split('.')[0] for diff in differences)
+            
+            return min(100.0, (len(diff_keys) / len(filtered_keys)) * 100.0)
+            
+        except (ZeroDivisionError, TypeError):
+            logger.warning("Error calculating drift percentage, returning 0.0")
+            return 0.0
+    
+    def is_drift_significant(self, drift: ConfigDrift) -> bool:
+        """Check if detected drift exceeds threshold."""
+        if drift.error:
+            return False
+        return drift.drift_percentage >= self.threshold
+    
+    def batch_detect(self, environments: List[Environment]) -> List[ComparisonResult]:
+        """Detect drift across multiple environments."""
+        results = []
+        
+        if len(environments) < 2:
+            logger.warning("Need at least 2 environments for comparison")
+            return results
+        
+        # Compare each environment with every other environment
+        for i, source_env in enumerate(environments):
+            for target_env in environments[i+1:]:
+                try:
+                    drift = self.detect_drift(source_env, target_env)
+                    results.append(ComparisonResult(
+                        source_environment=source_env.name,
+                        target_environment=target_env.name,
+                        drift=drift,
+                        is_significant=self.is_drift_significant(drift)
+                    ))
+                except Exception as e:
+                    logger.error(f"Error in batch detection for {source_env.name} vs {target_env.name}: {str(e)}")
+                    continue
+        
+        return results
