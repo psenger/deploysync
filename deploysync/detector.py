@@ -1,19 +1,18 @@
 import logging
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Any
 from datetime import datetime
-import json
 from .models import Environment, ConfigDrift, ComparisonResult
-from .config import Config
+from .config import DeploySyncConfig
 
 logger = logging.getLogger(__name__)
 
 class DriftDetector:
     """Detects configuration drift between environments."""
     
-    def __init__(self, config: Config):
+    def __init__(self, config: DeploySyncConfig):
         self.config = config
         self.threshold = config.drift_threshold
-        self.ignored_keys = set(config.ignored_keys or [])
+        self.ignored_keys = set(config.ignore_keys or [])
         
     def detect_drift(self, source_env: Environment, target_env: Environment) -> ConfigDrift:
         """Detect drift between two environments."""
@@ -133,10 +132,14 @@ class DriftDetector:
             return 0.0
     
     def is_drift_significant(self, drift: ConfigDrift) -> bool:
-        """Check if detected drift exceeds threshold."""
+        """Check if detected drift exceeds threshold.
+
+        Threshold is expressed as a decimal (0.0-1.0) where 0.1 = 10%.
+        Drift percentage is 0-100, so we convert threshold to percentage for comparison.
+        """
         if drift.error:
             return False
-        return drift.drift_percentage >= self.threshold
+        return drift.drift_percentage >= (self.threshold * 100)
     
     def batch_detect(self, environments: List[Environment]) -> List[ComparisonResult]:
         """Detect drift across multiple environments."""
